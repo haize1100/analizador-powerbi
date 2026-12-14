@@ -2090,40 +2090,95 @@ function parseDateText(s) {
   const serial = (Date.UTC(y, mo - 1, d) - Date.UTC(1899, 11, 30)) / 864e5 + (hh * 3600 + mi * 60 + ss) / 86400;
   return { serial, hasTime: hasTime && (hh || mi || ss) };
 }
-/* Arma el mismo resultado que xlsxScan a partir del texto pegado.
-   onlyHeaders: el usuario escribió solo los nombres de las columnas (uno por línea) */
-function scanFromPaste(text, onlyHeaders) {
-  let rows = parseTSV(text);
-  if (onlyHeaders) rows = [rows.map(r => r.join(' ').trim()).filter(Boolean)];
-  if (!rows.length) return null;
-  const header = rows[0].map(h => String(h).trim()), data = rows.slice(1);
-  const ncols = Math.max(header.length, ...data.map(r => r.length));
-  const columns = [];
-  for (let i = 0; i < ncols; i++) {
-    const a = { n: 0, num: 0, int: 0, date: 0, datetime: 0, time: 0, text: 0, textNum: 0, textDate: 0, bool: 0, err: 0, pct: 0, cur: 0, fmt: {}, hasFraction: false, min: null, max: null };
-    const distinct = new Set(), examples = [], textExamples = [];
-    for (const r of data) {
-      const s = (r[i] ?? '').trim(); if (s === '') continue;
-      a.n++; if (examples.length < 4) examples.push(s);
+/* Acumulador de datos pegados: admite cientos de miles de filas y pegar por partes.
+   No guarda las filas: solo estadísticas por columna, ejemplos y hasta 60.000 valores distintos. */
+const PASTE_DISTINCT_MAX = 60000;
+class PasteAcc {
+  constructor() { this.header = null; this.cols = []; this.rows = 0; this.preview = []; this.blocks = 0; }
+  col(i) {
+    return this.cols[i] || (this.cols[i] = { a: { n: 0, num: 0, int: 0, date: 0, datetime: 0, time: 0, text: 0, textNum: 0, textDate: 0, bool: 0, err: 0, pct: 0, cur: 0, fmt: {}, hasFraction: false, min: null, max: null }, distinct: new Set(), over: false, examples: [], textExamples: [] });
+  }
+  record(r) {
+    if (!this.header) { this.header = r.map(h => String(h).trim()); return; }
+    if (r.length === this.header.length && r[0].trim() === this.header[0] && r.every((x, i) => x.trim() === this.header[i])) return; // títulos repetidos al pegar por partes
+    let any = false; for (const x of r) if (x.trim() !== '') { any = true; break; }
+    if (!any) return;
+    this.rows++;
+    if (this.preview.length < 8) this.preview.push(r);
+    for (let i = 0; i < r.length; i++) {
+      const s = r[i].trim(); if (s === '') continue;
+      const C = this.col(i), a = C.a; a.n++;
+      if (C.examples.length < 4) C.examples.push(s);
       let key;
-      if (ERR_TXT.test(s)) { a.err++; continue; }
-      if (/^(verdadero|falso|true|false)$/i.test(s)) { a.bool++; key = s.toLowerCase(); }
-      else if (/^\d{1,2}:\d{2}(:\d{2})?(\s?[ap]\.?\s?m\.?)?$/i.test(s)) { a.time++; key = s; }
+      const c0 = s.charCodeAt(0);
+      if (c0 === 35 && ERR_TXT.test(s)) { a.err++; continue; }
+      if ((c0 | 32) >= 97 && (c0 | 32) <= 122 && c0 !== 83 && c0 !== 85 && c0 !== 80 && c0 !== 115 && c0 !== 117 && c0 !== 112) { // empieza con letra (no S/, US$, PEN): texto o lógico
+        if (/^(verdadero|falso|true|false)$/i.test(s)) { a.bool++; key = s.toLowerCase(); }
+        else { a.text++; key = s; if (C.textExamples.length < 4) C.textExamples.push(s); }
+      } else if (/^\d{1,2}:\d{2}(:\d{2})?(\s?[ap]\.?\s?m\.?)?$/i.test(s)) { a.time++; key = s; }
       else {
         const dt = parseDateText(s), nm = dt ? null : parseNumText(s);
         if (dt) { if (dt.hasTime) { a.datetime++; a.hasFraction = true; } else a.date++; key = String(Math.floor(dt.serial)); }
         else if (nm) {
           a.num++; if (Number.isInteger(nm.v)) a.int++; else a.hasFraction = true;
           if (nm.pct) a.pct++; if (nm.cur) a.cur++;
-          a.min = a.min == null ? nm.v : Math.min(a.min, nm.v); a.max = a.max == null ? nm.v : Math.max(a.max, nm.v);
+          if (a.min === null || nm.v < a.min) a.min = nm.v; if (a.max === null || nm.v > a.max) a.max = nm.v;
           key = String(nm.v);
-        } else { a.text++; key = s; if (textExamples.length < 4) textExamples.push(s); }
+        } else { a.text++; key = s; if (C.textExamples.length < 4) C.textExamples.push(s); }
       }
-      distinct.add(normKey(key));
+      if (!C.over) { C.distinct.add(normKey(key)); if (C.distinct.size > PASTE_DISTINCT_MAX) { C.over = true; C.distinct = new Set(); } }
     }
-    columns.push({ idx: i, letter: colLetter(i), header: header[i] || '', stats: { ...a, distinctCount: distinct.size }, textExamples, examples, values: distinct });
   }
-  return { rows: data.length, complete: false, pasted: true, headerRow: 1, columns, preview: data.slice(0, 8).map(r => Array.from({ length: ncols }, (_, i) => r[i] ?? '')), firstRows: [] };
+  /* Recorre el texto (separado por tabulaciones, como lo copia Excel). Cede el control cada cierto número de filas. */
+  async add(text, onProgress, chunk = 4000) {
+    text = String(text || ''); const n = text.length; let pos = 0, k = 0;
+    this.blocks++;
+    let q = -2; // posición de la próxima comilla (se recalcula solo cuando se pasa de largo)
+    while (pos < n) {
+      let end = text.indexOf('\n', pos); if (end < 0) end = n;
+      let r;
+      if (q !== -1 && q < pos) { q = text.indexOf('"', pos); }
+      if (q < 0 || q > end) { let line = text.slice(pos, end); if (line.endsWith('\r')) line = line.slice(0, -1); r = line.split('\t'); pos = end + 1; }
+      else { const res = readQuotedRecord(text, pos); r = res.r; pos = res.pos; }
+      this.record(r);
+      if (++k % chunk === 0) { if (onProgress) onProgress(pos / n, this.rows); await new Promise(res => setTimeout(res, 0)); }
+    }
+    if (onProgress) onProgress(1, this.rows);
+  }
+  addSync(text) { const rows = parseTSV(text); this.blocks++; for (const r of rows) this.record(r); }
+  result(onlyHeaders) {
+    const header = this.header || [];
+    const ncols = Math.max(header.length, this.cols.length);
+    const columns = [];
+    for (let i = 0; i < ncols; i++) {
+      const C = this.cols[i] || this.col(i);
+      columns.push({ idx: i, letter: colLetter(i), header: header[i] || '', stats: { ...C.a, distinctCount: C.over ? null : C.distinct.size }, textExamples: C.textExamples, examples: C.examples, values: C.over ? null : C.distinct });
+    }
+    return { rows: this.rows, complete: false, pasted: true, headerRow: 1, columns, preview: this.preview.map(r => Array.from({ length: ncols }, (_, i) => r[i] ?? '')), firstRows: [], blocks: this.blocks, onlyHeaders: !!onlyHeaders };
+  }
+}
+/* Un registro con comillas (celdas que contienen tabulación, salto de línea o comillas) */
+function readQuotedRecord(text, pos) {
+  const r = []; let cur = '', q = false, i = pos; const n = text.length;
+  while (i < n) {
+    const ch = text[i];
+    if (q) { if (ch === '"') { if (text[i + 1] === '"') { cur += '"'; i += 2; continue; } q = false; i++; continue; } cur += ch; i++; continue; }
+    if (ch === '"' && cur === '') { q = true; i++; continue; }
+    if (ch === '\t') { r.push(cur); cur = ''; i++; continue; }
+    if (ch === '\n') { i++; break; }
+    if (ch === '\r' && text[i + 1] === '\n') { i += 2; break; }
+    cur += ch; i++;
+  }
+  r.push(cur);
+  return { r, pos: i };
+}
+/* Versión directa (pocas filas o solo nombres de columnas) */
+function scanFromPaste(text, onlyHeaders) {
+  const acc = new PasteAcc();
+  if (onlyHeaders) { const names = parseTSV(text).map(r => r.join(' ').trim()).filter(Boolean); if (!names.length) return null; acc.record(names); }
+  else acc.addSync(text);
+  if (!acc.header) return null;
+  return acc.result(onlyHeaders);
 }
 
 async function readSharedStrings(book, need) {
@@ -2387,21 +2442,40 @@ function suggestColMap(oldCol, newTable) {
 
 /* ---------------------------- Reescritura de DAX ---------------------------- */
 // ctx: { mapCol(oldT, oldC) -> {t,c}|null, mapTable(oldT) -> name|null, isOldTable(name), measureNames:Set(lower), bareMap(name)->newName|null }
+const TI_FNS = new Set(['SAMEPERIODLASTYEAR', 'DATEADD', 'TOTALYTD', 'TOTALMTD', 'TOTALQTD', 'DATESYTD', 'DATESMTD', 'DATESQTD', 'PARALLELPERIOD', 'PREVIOUSDAY', 'PREVIOUSMONTH', 'PREVIOUSQUARTER', 'PREVIOUSYEAR', 'NEXTDAY', 'NEXTMONTH', 'NEXTQUARTER', 'NEXTYEAR', 'DATESINPERIOD', 'DATESBETWEEN', 'STARTOFMONTH', 'STARTOFQUARTER', 'STARTOFYEAR', 'ENDOFMONTH', 'ENDOFQUARTER', 'ENDOFYEAR', 'FIRSTDATE', 'LASTDATE', 'OPENINGBALANCEMONTH', 'OPENINGBALANCEQUARTER', 'OPENINGBALANCEYEAR', 'CLOSINGBALANCEMONTH', 'CLOSINGBALANCEQUARTER', 'CLOSINGBALANCEYEAR']);
+const DATE_VARIATION = { Date: 'Fecha', Fecha: 'Fecha', Year: 'Año', 'Año': 'Año', Quarter: 'Trimestre', Trimestre: 'Trimestre', Month: 'Mes', Mes: 'Mes', Day: 'Día', 'Día': 'Día' };
 function rewriteDax(expr, ctx) {
   const toks = daxTokens(expr);
   const out = []; const unmapped = [];
   const nextSig = i => { for (let j = i + 1; j < toks.length; j++) if (toks[j].t !== 'ws' && toks[j].t !== 'com') return j; return -1; };
+  const fn = []; let prevSig = null; // pila de funciones abiertas
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i], raw = expr.slice(t.s, t.e);
+    if (t.t === 'p' && t.v === '(') fn.push(prevSig && prevSig.t === 'id' ? prevSig.v.toUpperCase() : '');
+    if (t.t === 'p' && t.v === ')') fn.pop();
+    if (t.t !== 'ws' && t.t !== 'com') prevSig = t;
     if (t.t === 'tbl' || t.t === 'id') {
       const j = nextSig(i);
       const nt = j >= 0 ? toks[j] : null;
       if (nt && nt.t === 'br' && (t.t === 'tbl' || nt.s === t.e)) {
         const m = ctx.mapCol(t.v, nt.v);
-        if (m) { out.push(qT(m.t) + qC(m.c)); i = j; continue; }
-        if (ctx.measureNames.has(U.lc(nt.v))) { out.push(qC(nt.v)); i = j; continue; }
+        if (m) {
+          const cal = ctx.calOf ? ctx.calOf(m.t, m.c) : null;
+          // variación de fecha automática: Tabla[Fecha].[Year] → Calendario[Año]
+          const k1 = nextSig(j), k2 = k1 >= 0 ? nextSig(k1) : -1;
+          if (k1 >= 0 && toks[k1].t === 'unk' && toks[k1].v === '.' && k2 >= 0 && toks[k2].t === 'br') {
+            const lvl = DATE_VARIATION[toks[k2].v];
+            if (cal && lvl) { out.push(qT(cal) + qC(lvl)); i = k2; prevSig = toks[k2]; continue; }
+            if (lvl === 'Fecha') { out.push(qT(m.t) + qC(m.c)); i = k2; prevSig = toks[k2]; continue; }
+            unmapped.push(t.v + '[' + nt.v + '].[' + toks[k2].v + ']');
+          }
+          // funciones de inteligencia de tiempo: deben usar la fecha del calendario
+          if (cal && TI_FNS.has(fn[fn.length - 1])) { out.push(qT(cal) + qC('Fecha')); i = j; prevSig = nt; continue; }
+          out.push(qT(m.t) + qC(m.c)); i = j; prevSig = nt; continue;
+        }
+        if (ctx.measureNames.has(U.lc(nt.v))) { out.push(qC(nt.v)); i = j; prevSig = nt; continue; }
         unmapped.push(t.v + '[' + nt.v + ']');
-        out.push(expr.slice(t.s, nt.e)); i = j; continue;
+        out.push(expr.slice(t.s, nt.e)); i = j; prevSig = nt; continue;
       }
       if (t.t === 'tbl' || (t.t === 'id' && ctx.isOldTable(t.v) && !(nt && nt.v === '('))) {
         const nn = ctx.mapTable(t.v);
@@ -3558,14 +3632,16 @@ const ACT = {
   usePaste(el) {
     const t = Bt(el.dataset.id); if (!t) return;
     const ta = document.getElementById('paste-' + t.id), only = document.getElementById('only-' + t.id);
+    const typed = only && only.checked;
     const txt = ta ? ta.value : '';
-    if (!txt.trim()) { alertBox('Primero pega los datos copiados desde Excel en el cuadro.'); return; }
+    if (typed ? !txt.trim() : !(t.pasteAcc && t.pasteAcc.header) && !txt.trim()) { alertBox(typed ? 'Escribe los nombres de las columnas en el cuadro, uno por línea.' : 'Primero copia en Excel (Ctrl + C), haz clic en el cuadro y pega con Ctrl + V.'); return; }
+    if (t.pasting) { alertBox('Espera a que termine de procesar lo pegado.'); return; }
     if (!t.fileName.trim() || !/\.(xlsx|xlsm)$/i.test(t.fileName.trim())) { alertBox('Escribe el nombre exacto del archivo de Excel, con su extensión (por ejemplo: Ventas 2026.xlsx).'); return; }
     if (!t.sheet.trim()) { alertBox('Escribe el nombre exacto de la hoja (la pestaña de abajo en Excel).'); return; }
-    const scan = scanFromPaste(txt, only && only.checked);
+    const scan = typed ? scanFromPaste(txt, true) : (t.pasteAcc && t.pasteAcc.header) ? t.pasteAcc.result(false) : scanFromPaste(txt, false);
     if (!scan || !scan.columns.some(c => c.header)) { alertBox('No se encontraron encabezados. Copia desde la fila de títulos de las columnas.'); return; }
     applyScan(t, scan);
-    t.status = scan.rows ? 'Datos pegados: ' + scan.rows.toLocaleString('es-PE') + ' filas de ejemplo' : 'Solo nombres de columnas (sin datos de ejemplo)';
+    t.status = scan.rows ? 'Datos pegados: ' + scan.rows.toLocaleString('es-PE') + ' filas' + (scan.blocks > 1 ? ' (en ' + scan.blocks + ' partes)' : '') : 'Solo nombres de columnas (sin datos de ejemplo)';
     t.unreadable = false; t.repaste = false;
     softRerender();
   },
@@ -3803,6 +3879,7 @@ function daxCtx() {
       if (ot.kind === 'Tabla de medidas') return B.measTable;
       const nt = Bt(B.map.tables[ot.name]); return nt ? nt.name : null;
     },
+    calOf: (t, c) => { const nt = B.tables.find(x => x.scan && x.name === t); return nt && B.cal.links[nt.id] === c ? B.cal.name : null; },
     bareMap: n => {
       for (const ot of oldDataTables()) { const oc = ot.columns.find(x => U.lc(x.name) === U.lc(n)); if (oc) { const r = newColFor(ot.name, oc.name); if (r && r.c !== oc.name) return r.c; } }
       return null;
@@ -4076,14 +4153,37 @@ function pasteCard(t, i) {
     '<label>Nombre exacto de la hoja<input data-b="tables.' + i + '.sheet" value="' + E(t.sheet) + '" placeholder="Hoja1" data-after="unapproveT" data-ix="' + i + '"></label>' +
     '<label>Fila de los títulos en Excel<input type="number" min="1" max="50" data-num="1" data-b="tables.' + i + '.headerRow" value="' + t.headerRow + '" data-after="unapproveT" data-ix="' + i + '"></label></div>' +
     '<small class="muted">La hoja es la pestaña de abajo en Excel. La fila de títulos es el número de fila donde están los nombres de las columnas (si hay filas de título arriba, Power BI las saltará).</small>';
-  if (t.scan && t.scan.pasted) h += '<p class="sm ok">✔ ' + E(t.status) + ' · ' + t.columns.length + ' columnas. <a href="#" data-act="repaste" data-id="' + t.id + '">pegar otra vez</a></p><details><summary>Ver filas pegadas</summary>' + previewTable(t) + '</details>';
-  if (!t.scan || t.repaste) h += '<ol class="sm steps"><li>Abre tu Excel como siempre.</li><li>Selecciona desde la <b>fila de títulos</b> hacia abajo unas 200 a 500 filas, con <b>todas las columnas</b> (o haz clic en la esquina para seleccionar todo si el archivo es pequeño).</li><li>Copia con <b>Ctrl + C</b>.</li><li>Haz clic en el cuadro de abajo y pega con <b>Ctrl + V</b>.</li></ol>' +
-    '<textarea class="dax" id="paste-' + t.id + '" rows="6" placeholder="Pega aquí (Ctrl + V) lo copiado de Excel…" spellcheck="false"></textarea>' +
+  if (t.scan && t.scan.pasted) h += '<p class="sm ok">✔ ' + E(t.status) + ' · ' + t.columns.length + ' columnas. ' + (t.pasteAcc ? '<a href="#" data-act="morePaste" data-id="' + t.id + '">pegar más filas</a> · ' : '') + '<a href="#" data-act="repaste" data-id="' + t.id + '">empezar de nuevo</a></p><details><summary>Ver filas pegadas</summary>' + previewTable(t) + '</details>';
+  if (!t.scan || t.repaste) h += '<ol class="sm steps"><li>Abre tu Excel como siempre.</li><li>Selecciona la tabla <b>desde la fila de títulos</b>, con <b>todas las columnas</b>. Puedes seleccionar todo (Ctrl + E o Ctrl + Shift + Fin): se admiten cientos de miles de filas.</li><li>Copia con <b>Ctrl + C</b>.</li><li>Haz clic en el cuadro de abajo y pega con <b>Ctrl + V</b>. Verás una barra de avance.</li></ol>' +
+    '<p class="sm muted">¿Excel no deja copiar tantas filas de una vez? Pega por partes: primero la parte con títulos y luego los siguientes bloques de filas (con o sin títulos); se van sumando. No hace falta pegar todo: con unos miles de filas ya se detectan bien los tipos; Power BI cargará el archivo completo desde la carpeta.</p>' +
+    '<textarea class="dax" id="paste-' + t.id + '" data-paste="' + t.id + '" rows="4" placeholder="Haz clic aquí y pega con Ctrl + V…" spellcheck="false"></textarea>' +
+    '<div class="sm" id="pbox-' + t.id + '">' + pasteStatus(t) + '</div>' +
     '<label class="sm"><input type="checkbox" id="only-' + t.id + '"> Si Excel no te deja copiar: escribe los nombres de las columnas, uno por línea, y marca esta casilla</label><br>' +
     '<button class="btn" data-act="usePaste" data-id="' + t.id + '">Usar estos datos</button>';
   return h + '</div>';
 }
-ACT.repaste = el => { const t = Bt(el.dataset.id); if (t) { t.repaste = true; softRerender(); } };
+ACT.repaste = el => { const t = Bt(el.dataset.id); if (t) { t.repaste = true; t.pasteAcc = null; softRerender(); } };
+ACT.morePaste = el => { const t = Bt(el.dataset.id); if (t) { t.repaste = true; softRerender(); } };
+ACT.clearPaste = el => { const t = Bt(el.dataset.id); if (t && !t.pasting) { t.pasteAcc = null; softRerender(); } };
+function pasteStatus(t) {
+  const a = t.pasteAcc;
+  if (t.pasting) return '<div class="prog"><div id="pprog-' + t.id + '" style="width:0%"></div></div><span id="pstat-' + t.id + '">Procesando lo pegado…</span>';
+  if (!a || !a.header) return '<span class="muted">Todavía no has pegado nada.</span>';
+  return '<span class="ok">✔ Pegado: <b>' + a.rows.toLocaleString('es-PE') + '</b> filas · <b>' + a.header.length + '</b> columnas' + (a.blocks > 1 ? ' · en ' + a.blocks + ' partes' : '') + '</span> · <a href="#" data-act="clearPaste" data-id="' + t.id + '">borrar lo pegado</a>';
+}
+/* Pegado grande: se lee el portapapeles directamente (no se pone el texto en la página, que se congelaría) */
+async function pasteInto(t, text) {
+  t.pasteAcc = t.pasteAcc || new PasteAcc(); t.pasting = true; softRerender();
+  let last = 0;
+  try {
+    await t.pasteAcc.add(text, (p, rows) => {
+      const now = Date.now(); if (now - last < 200) return; last = now;
+      const b = document.getElementById('pprog-' + t.id), s = document.getElementById('pstat-' + t.id);
+      if (b) b.style.width = (p * 100).toFixed(1) + '%'; if (s) s.textContent = 'Procesando… ' + rows.toLocaleString('es-PE') + ' filas';
+    });
+  } catch (e) { console.error(e); alertBox('No se pudo procesar lo pegado: ' + e.message); }
+  t.pasting = false; softRerender();
+}
 AFTER.unapproveT = el => { const t = B.tables[+el.dataset.ix]; if (t) t.approved = false; };
 function firstRowsTable(rows) { return '<div class="scroll"><table class="t sm"><tbody>' + rows.map(r => '<tr><th>Fila ' + r.r + '</th>' + r.text.map(x => '<td>' + E(x) + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>'; }
 function previewTable(t) {
@@ -4330,6 +4430,16 @@ document.addEventListener('DOMContentLoaded', () => {
   bind($('#view'));
   const inX = $('#in-excel');
   inX.onchange = () => { const fl = [...inX.files]; inX.value = ''; if (fl.length) addExcelFiles(fl); };
+  $('#view').addEventListener('paste', e => {
+    const ta = e.target.closest && e.target.closest('textarea[data-paste]'); if (!ta) return;
+    const t = Bt(ta.dataset.paste); if (!t) return;
+    const only = document.getElementById('only-' + t.id); if (only && only.checked) return; // modo escribir a mano
+    e.preventDefault();
+    if (t.pasting) { alertBox('Espera a que termine de procesar lo pegado.'); return; }
+    const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+    if (!text) { alertBox('No llegó nada al pegar. Copia de nuevo en Excel (Ctrl + C) y vuelve a pegar. Si la seguridad de la empresa bloquea copiar, escribe los nombres de las columnas y marca la casilla.'); return; }
+    pasteInto(t, text);
+  });
   $('#view').addEventListener('change', e => { if (e.target.id === 'sum-meas') { B.rep.summary.measures = [...e.target.selectedOptions].map(o => o.value); B.rep.approved = false; } });
 });
 </script>

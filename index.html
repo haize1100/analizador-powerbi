@@ -266,6 +266,9 @@ textarea.dax{width:100%;font-family:var(--mono);font-size:12.5px;line-height:1.5
 .dlg-box{background:#fff;border-radius:10px;padding:20px 22px;max-width:520px;width:calc(100% - 40px);box-shadow:0 12px 40px rgba(0,0,0,.25)}
 .dlg-box p{margin:0 0 16px;white-space:pre-wrap}
 .dlg-btns{display:flex;justify-content:flex-end;gap:10px}
+.paste{display:grid;gap:10px}
+.paste .steps{margin:4px 0 0;padding-left:20px}
+.paste textarea.dax{min-height:120px}
 </style>
 </head>
 <body>
@@ -1816,9 +1819,35 @@ function parseStyles(xml) {
   return { kinds, codes };
 }
 
+/* ¿Qué tipo de archivo es realmente? Un .xlsx normal es un ZIP (empieza con «PK»). */
+function fileKind(u8) {
+  const hex = [...u8.subarray(0, 8)].map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+  const ascii = [...u8.subarray(0, 16)].map(b => b >= 32 && b < 127 ? String.fromCharCode(b) : '·').join('');
+  if (u8[0] === 0x50 && u8[1] === 0x4B) return { kind: 'zip', hex, ascii };
+  if (u8[0] === 0xD0 && u8[1] === 0xCF && u8[2] === 0x11 && u8[3] === 0xE0) {
+    // Documento OLE: o es un Excel cifrado (contraseña / etiqueta de confidencialidad) o un .xls antiguo
+    const pat = [69, 0, 110, 0, 99, 0, 114, 0, 121, 0, 112, 0, 116, 0, 101, 0, 100, 0, 80, 0]; // «EncryptedP» en UTF-16
+    outer: for (let i = 0; i + pat.length <= u8.length; i++) {
+      if (u8[i] !== 69) continue;
+      for (let k = 1; k < pat.length; k++) if (u8[i + k] !== pat[k]) continue outer;
+      return { kind: 'encrypted', hex, ascii };
+    }
+    return { kind: 'xls', hex, ascii };
+  }
+  return { kind: 'unknown', hex, ascii };
+}
+function notReadableMessage(name, fk) {
+  if (fk.kind === 'encrypted') return '«' + name + '» está protegido (cifrado con contraseña, etiqueta de confidencialidad o el sistema de seguridad de la empresa). Excel lo abre porque tu computadora lo descifra, pero el navegador recibe el archivo cifrado y no puede leerlo.';
+  if (fk.kind === 'xls') return '«' + name + '» es un Excel antiguo (.xls) aunque su nombre diga otra cosa. Ábrelo en Excel y guárdalo como «Libro de Excel (.xlsx)».';
+  return '«' + name + '» no se puede leer como Excel. Lo más probable es que esté protegido por el sistema de seguridad (DRM) de la empresa: Excel lo abre porque tu computadora lo descifra, pero el navegador recibe el archivo cifrado. (Firma del archivo: ' + fk.hex + ' «' + fk.ascii + '»)';
+}
+
 async function xlsxOpen(file) {
   const buf = await file.arrayBuffer();
-  const zip = readZip(buf);
+  const fk = fileKind(new Uint8Array(buf));
+  if (fk.kind !== 'zip') { const e = new Error(notReadableMessage(file.name, fk)); e.code = fk.kind; throw e; }
+  let zip;
+  try { zip = readZip(buf); } catch (e) { const e2 = new Error('«' + file.name + '» parece dañado o incompleto (no se pudo abrir). Ábrelo en Excel y guárdalo de nuevo como .xlsx.'); e2.code = 'broken'; throw e2; }
   const find = re => zip.names.find(n => re.test(n));
   const wbPath = find(/^xl\/workbook\.xml$/i);
   if (!wbPath) throw new Error('«' + file.name + '» no parece un Excel .xlsx. Si es un .xls antiguo o .xlsb, ábrelo en Excel y guárdalo como .xlsx.');
@@ -2006,6 +2035,96 @@ async function xlsxScan(book, sheet, opts = {}) {
   };
 }
 const normKey = s => { s = String(s).trim().toLowerCase(); if (/^-?\d+(\.0+)?$/.test(s)) s = String(parseInt(s, 10)); return s; };
+
+/* ---------------- Datos pegados desde Excel (Ctrl+C → Ctrl+V) ----------------
+   Excel copia como texto separado por tabulaciones, con los valores tal como se ven. */
+function parseTSV(text) {
+  const rows = []; let row = [], cur = '', q = false, i = 0;
+  text = String(text || '').replace(/\r\n?/g, '\n');
+  while (i < text.length) {
+    const ch = text[i];
+    if (q) { if (ch === '"') { if (text[i + 1] === '"') { cur += '"'; i += 2; continue; } q = false; i++; continue; } cur += ch; i++; continue; }
+    if (ch === '"' && cur === '') { q = true; i++; continue; }
+    if (ch === '\t') { row.push(cur); cur = ''; i++; continue; }
+    if (ch === '\n') { row.push(cur); rows.push(row); row = []; cur = ''; i++; continue; }
+    cur += ch; i++;
+  }
+  if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+  while (rows.length && rows[rows.length - 1].every(c => c.trim() === '')) rows.pop();
+  return rows;
+}
+const ERR_TXT = /^#(N\/A|N\/D|¡?DIV\/0!|¡?VALOR!|VALUE!|¡?REF!|REF!|¿?NOMBRE\?|NAME\?|¡?NUM!|NUM!|¡?NULO!|NULL!|SPILL!|¡?DESBORDAMIENTO!)$/i;
+/* Interpreta un texto como número (1,234.56 · 1.234,56 · S/ 1,234 · 12% · (45)) */
+function parseNumText(s) {
+  let t = s.trim(), pct = false, cur = false, neg = false;
+  if (/^\(.*\)$/.test(t)) { neg = true; t = t.slice(1, -1).trim(); }
+  if (/%$/.test(t)) { pct = true; t = t.slice(0, -1).trim(); }
+  const c2 = t.replace(/^(S\/\.?|US\$|\$|€|USD|PEN)\s*|\s*(S\/\.?|US\$|\$|€|USD|PEN)$/i, '');
+  if (c2 !== t) { cur = true; t = c2.trim(); }
+  if (t.startsWith('-')) { neg = !neg; t = t.slice(1).trim(); }
+  if (!/^[\d.,\s ]+$/.test(t) || !/\d/.test(t)) return null;
+  t = t.replace(/[\s ]/g, '');
+  if (/^0\d/.test(t) && !/[.,]/.test(t)) return null; // código con ceros a la izquierda: es texto
+  const lc = t.lastIndexOf(','), ld = t.lastIndexOf('.');
+  let norm;
+  if (lc >= 0 && ld >= 0) norm = lc > ld ? t.replace(/\./g, '').replace(',', '.') : t.replace(/,/g, '');
+  else if (lc >= 0) norm = /^\d{1,3}(,\d{3})+$/.test(t) ? t.replace(/,/g, '') : t.replace(',', '.');
+  else if (ld >= 0) norm = /^\d{1,3}(\.\d{3}){2,}$/.test(t) ? t.replace(/\./g, '') : t;
+  else norm = t;
+  if ((norm.match(/\./g) || []).length > 1) return null;
+  let v = Number(norm); if (!isFinite(v)) return null;
+  if (neg) v = -v; if (pct) v = v / 100;
+  return { v, pct, cur };
+}
+function parseDateText(s) {
+  let m = /^\s*(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([ap]\.?\s?m\.?)?)?\s*$/i.exec(s);
+  let y, mo, d, hh = 0, mi = 0, ss = 0, hasTime = false;
+  if (m) {
+    let a = +m[1], b = +m[2]; y = +m[3]; if (y < 100) y += 2000;
+    if (a > 12 && b <= 12) { d = a; mo = b; } else if (b > 12 && a <= 12) { d = b; mo = a; } else { d = a; mo = b; } // por defecto día/mes (Perú)
+    if (m[4] !== undefined) { hasTime = true; hh = +m[4]; mi = +m[5]; ss = +(m[6] || 0); if (m[7] && /p/i.test(m[7]) && hh < 12) hh += 12; if (m[7] && /a/i.test(m[7]) && hh === 12) hh = 0; }
+  } else if ((m = /^\s*(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(s))) {
+    y = +m[1]; mo = +m[2]; d = +m[3]; if (m[4] !== undefined) { hasTime = true; hh = +m[4]; mi = +m[5]; ss = +(m[6] || 0); }
+  } else return null;
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || y < 1900 || y > 2200) return null;
+  const serial = (Date.UTC(y, mo - 1, d) - Date.UTC(1899, 11, 30)) / 864e5 + (hh * 3600 + mi * 60 + ss) / 86400;
+  return { serial, hasTime: hasTime && (hh || mi || ss) };
+}
+/* Arma el mismo resultado que xlsxScan a partir del texto pegado.
+   onlyHeaders: el usuario escribió solo los nombres de las columnas (uno por línea) */
+function scanFromPaste(text, onlyHeaders) {
+  let rows = parseTSV(text);
+  if (onlyHeaders) rows = [rows.map(r => r.join(' ').trim()).filter(Boolean)];
+  if (!rows.length) return null;
+  const header = rows[0].map(h => String(h).trim()), data = rows.slice(1);
+  const ncols = Math.max(header.length, ...data.map(r => r.length));
+  const columns = [];
+  for (let i = 0; i < ncols; i++) {
+    const a = { n: 0, num: 0, int: 0, date: 0, datetime: 0, time: 0, text: 0, textNum: 0, textDate: 0, bool: 0, err: 0, pct: 0, cur: 0, fmt: {}, hasFraction: false, min: null, max: null };
+    const distinct = new Set(), examples = [], textExamples = [];
+    for (const r of data) {
+      const s = (r[i] ?? '').trim(); if (s === '') continue;
+      a.n++; if (examples.length < 4) examples.push(s);
+      let key;
+      if (ERR_TXT.test(s)) { a.err++; continue; }
+      if (/^(verdadero|falso|true|false)$/i.test(s)) { a.bool++; key = s.toLowerCase(); }
+      else if (/^\d{1,2}:\d{2}(:\d{2})?(\s?[ap]\.?\s?m\.?)?$/i.test(s)) { a.time++; key = s; }
+      else {
+        const dt = parseDateText(s), nm = dt ? null : parseNumText(s);
+        if (dt) { if (dt.hasTime) { a.datetime++; a.hasFraction = true; } else a.date++; key = String(Math.floor(dt.serial)); }
+        else if (nm) {
+          a.num++; if (Number.isInteger(nm.v)) a.int++; else a.hasFraction = true;
+          if (nm.pct) a.pct++; if (nm.cur) a.cur++;
+          a.min = a.min == null ? nm.v : Math.min(a.min, nm.v); a.max = a.max == null ? nm.v : Math.max(a.max, nm.v);
+          key = String(nm.v);
+        } else { a.text++; key = s; if (textExamples.length < 4) textExamples.push(s); }
+      }
+      distinct.add(normKey(key));
+    }
+    columns.push({ idx: i, letter: colLetter(i), header: header[i] || '', stats: { ...a, distinctCount: distinct.size }, textExamples, examples, values: distinct });
+  }
+  return { rows: data.length, complete: false, pasted: true, headerRow: 1, columns, preview: data.slice(0, 8).map(r => Array.from({ length: ncols }, (_, i) => r[i] ?? '')), firstRows: [] };
+}
 
 async function readSharedStrings(book, need) {
   const out = new Map();
@@ -2416,7 +2535,7 @@ function excelM(t, param) {
   if (t.headerRow > 1) { S.push(['Filas de título omitidas', 'Table.Skip(' + prev + ', ' + (t.headerRow - 1) + ')']); prev = mId('Filas de título omitidas'); }
   S.push(['Encabezados promovidos', 'Table.PromoteHeaders(' + prev + ', [PromoteAllScalars=true])']); prev = mId('Encabezados promovidos');
   const inc = t.columns.filter(c => c.include);
-  if (inc.length < t.columns.length) { S.push(['Columnas elegidas', 'Table.SelectColumns(' + prev + ', {' + inc.map(c => mq(c.sourceHeader)).join(', ') + '})']); prev = mId('Columnas elegidas'); }
+  { S.push(['Columnas elegidas', 'Table.SelectColumns(' + prev + ', {' + inc.map(c => mq(c.sourceHeader)).join(', ') + '})']); prev = mId('Columnas elegidas'); }
   const ren = inc.filter(c => c.sourceHeader !== c.name);
   if (ren.length) { S.push(['Columnas renombradas', 'Table.RenameColumns(' + prev + ', {' + ren.map(c => '{' + mq(c.sourceHeader) + ', ' + mq(c.name) + '}').join(', ') + '})']); prev = mId('Columnas renombradas'); }
   S.push(['Tipo cambiado', 'Table.TransformColumnTypes(' + prev + ', {' + inc.map(c => '{' + mq(c.name) + ', ' + TYPES[c.type].m + '}').join(', ') + '})']);
@@ -3424,7 +3543,7 @@ const AFTER = {
   type(el) { const [ti, ci] = el.dataset.ix.split(',').map(Number); const c = B.tables[ti].columns[ci]; c.fmt = TYPES[c.type].fmts[0][0]; c.summarize = TYPES[c.type].sum; c.decided = true; B.tables[ti].approved = false; },
   colname(el) { const [ti] = el.dataset.ix.split(',').map(Number); B.tables[ti].approved = false; },
   unapprove(el) { const [ti] = el.dataset.ix.split(',').map(Number); B.tables[ti].approved = false; },
-  rescan(el) { const t = B.tables[+el.dataset.ix]; scanTable(t); },
+  rescan(el) { const t = B.tables[+el.dataset.ix]; if (t.book) scanTable(t); else { t.approved = false; softRerender(); } },
   measedit(el) { const m = B.meas[el.dataset.name]; m.edited = true; m.check = null; },
   mapchg(el) { if (/^map\./.test(el.dataset.b || '')) B.map.touched[el.dataset.b] = true; B.map.approved = false; refreshMeasures(true); },
 };
@@ -3432,6 +3551,24 @@ const AFTER = {
 /* ---------------------------- Acciones ---------------------------- */
 const ACT = {
   addExcel() { $('#in-excel').click(); },
+  addPasteTable() {
+    B.tables.push({ id: 't' + (B.seq++), fileName: 'MiArchivo.xlsx', file: null, size: 0, book: null, sheet: 'Hoja1', headerRow: 1, limit: 0, name: 'Nueva tabla', scan: null, columns: [], status: '', progress: 0, approved: false, error: true, unreadable: true, manual: true });
+    softRerender();
+  },
+  usePaste(el) {
+    const t = Bt(el.dataset.id); if (!t) return;
+    const ta = document.getElementById('paste-' + t.id), only = document.getElementById('only-' + t.id);
+    const txt = ta ? ta.value : '';
+    if (!txt.trim()) { alertBox('Primero pega los datos copiados desde Excel en el cuadro.'); return; }
+    if (!t.fileName.trim() || !/\.(xlsx|xlsm)$/i.test(t.fileName.trim())) { alertBox('Escribe el nombre exacto del archivo de Excel, con su extensión (por ejemplo: Ventas 2026.xlsx).'); return; }
+    if (!t.sheet.trim()) { alertBox('Escribe el nombre exacto de la hoja (la pestaña de abajo en Excel).'); return; }
+    const scan = scanFromPaste(txt, only && only.checked);
+    if (!scan || !scan.columns.some(c => c.header)) { alertBox('No se encontraron encabezados. Copia desde la fila de títulos de las columnas.'); return; }
+    applyScan(t, scan);
+    t.status = scan.rows ? 'Datos pegados: ' + scan.rows.toLocaleString('es-PE') + ' filas de ejemplo' : 'Solo nombres de columnas (sin datos de ejemplo)';
+    t.unreadable = false; t.repaste = false;
+    softRerender();
+  },
   removeTable(el) { const id = el.dataset.id; B.tables = B.tables.filter(t => t.id !== id); B.rels = B.rels.filter(r => r.fromT !== id && r.toT !== id); delete B.cal.links[id]; softRerender(); },
   cancelScan(el) { const t = Bt(el.dataset.id); if (t && t.signal) t.signal.cancel = true; },
   approveTable(el) {
@@ -3527,7 +3664,7 @@ async function addExcelFiles(files) {
       if (!vis.length) throw new Error('No tiene hojas visibles.');
       t.sheet = vis.sort((a, b) => b.size - a.size)[0].name;
       await scanTable(t);
-    } catch (e) { console.error(e); t.status = 'Error: ' + e.message; t.error = true; softRerender(); }
+    } catch (e) { console.error(e); t.status = e.message; t.error = true; t.unreadable = true; t.errCode = e.code || ''; softRerender(); }
   }
 }
 async function scanTable(t) {
@@ -3540,7 +3677,13 @@ async function scanTable(t) {
       headerRow: t.headerRow, limit: t.limit, signal: t.signal,
       onProgress: (p, rows) => { t.progress = p; t.rowsSoFar = rows; const now = Date.now(); if (now - last > 250) { last = now; const el = document.getElementById('prog-' + t.id); if (el) { el.style.width = (p * 100).toFixed(1) + '%'; const tx = document.getElementById('progt-' + t.id); if (tx) tx.textContent = rows.toLocaleString('es-PE') + ' filas leídas'; } } }
     });
-    t.scan = scan;
+    applyScan(t, scan);
+    t.status = scan.complete ? 'Leídas todas las filas' : 'Muestra de ' + scan.rows.toLocaleString('es-PE') + ' filas';
+  } catch (e) { console.error(e); t.status = 'Error: ' + e.message; t.error = true; }
+  softRerender();
+}
+function applyScan(t, scan) {
+    t.scan = scan; t.error = false; t.approved = false;
     const seen = new Map();
     t.columns = scan.columns.filter(c => c.header || c.stats.n).map(c => {
       let src = c.header !== '' ? c.header : 'Column' + (c.idx + 1);
@@ -3548,12 +3691,10 @@ async function scanTable(t) {
       const dupWarn = n > 0;
       if (n > 0) src = src + '_' + n;
       const inf = inferColumn(c);
+      if (!c.stats.n && scan.pasted) { inf.note = 'Sin datos de ejemplo: elige el tipo a mano.'; }
       return { idx: c.idx, letter: c.letter, sourceHeader: src, name: (c.header || '').trim() || ('Columna ' + c.letter), include: !!c.header, type: inf.type, fmt: inf.fmt, summarize: inf.summarize, note: inf.note + (dupWarn ? ' Encabezado repetido en Excel: Power BI lo renombra; verifica.' : '') + (!c.header ? ' Sin encabezado en Excel.' : ''), needsDecision: inf.needsDecision, decided: false, stats: c.stats, examples: c.examples, textExamples: c.textExamples, values: c.values };
     });
-    t.status = scan.complete ? 'Leídas todas las filas' : 'Muestra de ' + scan.rows.toLocaleString('es-PE') + ' filas';
     mergeRelSuggestions(); autoCalendarLinks(); suggestAllMappings(true);
-  } catch (e) { console.error(e); t.status = 'Error: ' + e.message; t.error = true; }
-  softRerender();
 }
 
 /* ---------------------------- Relaciones ---------------------------- */
@@ -3904,19 +4045,20 @@ ACT.loadOld = () => { $('#btn-folder').click(); };
 
 function vbExcel() {
   let h = '<h1>Mis Excel</h1><p class="sub">Agrega los Excel con tus datos (completos). Solo se leen para conocer columnas y tipos: no se modifican ni salen de tu computadora.</p>';
-  h += '<div class="card"><button class="btn" data-act="addExcel">+ Agregar archivos Excel</button> <span class="muted sm">Formatos: .xlsx, .xlsm. Puedes elegir varios a la vez.</span></div>';
+  h += '<div class="card"><button class="btn" data-act="addExcel">+ Agregar archivos Excel</button> <button class="btn ghost" data-act="addPasteTable">+ Agregar tabla pegando desde Excel</button><div class="muted sm" style="margin-top:6px">Formatos: .xlsx, .xlsm (puedes elegir varios a la vez). Si tus Excel están protegidos por la seguridad de la empresa, usa «pegando desde Excel».</div></div>';
   B.tables.forEach((t, i) => {
-    h += '<div class="card tcard"><div class="tc-h"><div><b>' + E(t.fileName) + '</b> <span class="muted sm">' + (t.size / 1048576).toFixed(1) + ' MB</span></div><button class="btn sm ghost" data-act="removeTable" data-id="' + t.id + '">Quitar</button></div>';
-    if (t.book) {
+    h += '<div class="card tcard"><div class="tc-h"><div><b>' + E(t.fileName) + '</b>' + (t.size ? ' <span class="muted sm">' + (t.size / 1048576).toFixed(1) + ' MB</span>' : '') + '</div><button class="btn sm ghost" data-act="removeTable" data-id="' + t.id + '">Quitar</button></div>';
+    if (t.book && !(t.scan && t.scan.pasted)) {
       h += '<div class="form row">' +
         '<label>Nombre de la tabla en Power BI<input data-b="tables.' + i + '.name" value="' + E(t.name) + '" data-rr></label>' +
         '<label>Hoja<select data-b="tables.' + i + '.sheet" data-after="rescan" data-ix="' + i + '">' + t.book.sheets.map(s => '<option' + (s.name === t.sheet ? ' selected' : '') + '>' + E(s.name) + '</option>').join('') + '</select></label>' +
         '<label>Fila de encabezados<input type="number" min="1" max="50" data-num="1" data-b="tables.' + i + '.headerRow" value="' + t.headerRow + '" data-after="rescan" data-ix="' + i + '"></label>' +
         '<label>Filas a revisar<select data-b="tables.' + i + '.limit" data-num="1" data-after="rescan" data-ix="' + i + '">' + [[20000, 'Primeras 20.000 (rápido)'], [200000, 'Primeras 200.000'], [1e12, 'Todas (más lento)']].map(([v, l]) => '<option value="' + v + '"' + (t.limit === v ? ' selected' : '') + '>' + l + '</option>').join('') + '</select></label></div>';
     }
-    if (!t.scan && !t.error) h += '<div class="prog"><div id="prog-' + t.id + '" style="width:' + (t.progress * 100) + '%"></div></div><div class="muted sm"><span id="progt-' + t.id + '">' + E(t.status) + '</span> <a href="#" data-act="cancelScan" data-id="' + t.id + '">detener aquí</a></div>';
+    if (t.unreadable || (t.scan && t.scan.pasted)) h += pasteCard(t, i);
+    else if (!t.scan && !t.error) h += '<div class="prog"><div id="prog-' + t.id + '" style="width:' + (t.progress * 100) + '%"></div></div><div class="muted sm"><span id="progt-' + t.id + '">' + E(t.status) + '</span> <a href="#" data-act="cancelScan" data-id="' + t.id + '">detener aquí</a></div>';
     else if (t.error) h += '<div class="note bad">' + E(t.status) + '</div>';
-    else {
+    if (t.scan && !t.scan.pasted) {
       h += '<p class="sm"><span class="' + (t.scan.complete ? 'ok' : 'muted') + '">' + E(t.status) + '</span> · ' + t.columns.length + ' columnas' + (t.scan.complete ? '' : ' · <span class="muted">la muestra sirve para detectar tipos; Power BI cargará todas las filas</span>') + '</p>';
       if (t.scan.firstRows.length && t.headerRow > 1 || !t.columns.some(c => c.include)) h += '<details open><summary>Primeras filas de la hoja (para elegir la fila de encabezados)</summary>' + firstRowsTable(t.scan.firstRows) + '</details>';
       h += '<details><summary>Ver primeras filas de datos</summary>' + previewTable(t) + '</details>';
@@ -3925,6 +4067,24 @@ function vbExcel() {
   });
   return h;
 }
+function pasteCard(t, i) {
+  let h = '';
+  if (t.unreadable && !t.manual) h += '<div class="note warn"><b>No se pudo leer este archivo directamente.</b><br>' + E(t.status) + '<br><br>No pasa nada: <b>pega los datos desde Excel</b> aquí abajo. La página solo necesita los encabezados y algunas filas para conocer las columnas y sus tipos. El Power BI que se genere leerá tu archivo completo desde la carpeta.</div>';
+  h += '<div class="paste"><div class="form row">' +
+    '<label>Nombre de la tabla en Power BI<input data-b="tables.' + i + '.name" value="' + E(t.name) + '" data-rr></label>' +
+    '<label>Nombre exacto del archivo<input data-b="tables.' + i + '.fileName" value="' + E(t.fileName) + '" data-after="unapproveT" data-ix="' + i + '"></label>' +
+    '<label>Nombre exacto de la hoja<input data-b="tables.' + i + '.sheet" value="' + E(t.sheet) + '" placeholder="Hoja1" data-after="unapproveT" data-ix="' + i + '"></label>' +
+    '<label>Fila de los títulos en Excel<input type="number" min="1" max="50" data-num="1" data-b="tables.' + i + '.headerRow" value="' + t.headerRow + '" data-after="unapproveT" data-ix="' + i + '"></label></div>' +
+    '<small class="muted">La hoja es la pestaña de abajo en Excel. La fila de títulos es el número de fila donde están los nombres de las columnas (si hay filas de título arriba, Power BI las saltará).</small>';
+  if (t.scan && t.scan.pasted) h += '<p class="sm ok">✔ ' + E(t.status) + ' · ' + t.columns.length + ' columnas. <a href="#" data-act="repaste" data-id="' + t.id + '">pegar otra vez</a></p><details><summary>Ver filas pegadas</summary>' + previewTable(t) + '</details>';
+  if (!t.scan || t.repaste) h += '<ol class="sm steps"><li>Abre tu Excel como siempre.</li><li>Selecciona desde la <b>fila de títulos</b> hacia abajo unas 200 a 500 filas, con <b>todas las columnas</b> (o haz clic en la esquina para seleccionar todo si el archivo es pequeño).</li><li>Copia con <b>Ctrl + C</b>.</li><li>Haz clic en el cuadro de abajo y pega con <b>Ctrl + V</b>.</li></ol>' +
+    '<textarea class="dax" id="paste-' + t.id + '" rows="6" placeholder="Pega aquí (Ctrl + V) lo copiado de Excel…" spellcheck="false"></textarea>' +
+    '<label class="sm"><input type="checkbox" id="only-' + t.id + '"> Si Excel no te deja copiar: escribe los nombres de las columnas, uno por línea, y marca esta casilla</label><br>' +
+    '<button class="btn" data-act="usePaste" data-id="' + t.id + '">Usar estos datos</button>';
+  return h + '</div>';
+}
+ACT.repaste = el => { const t = Bt(el.dataset.id); if (t) { t.repaste = true; softRerender(); } };
+AFTER.unapproveT = el => { const t = B.tables[+el.dataset.ix]; if (t) t.approved = false; };
 function firstRowsTable(rows) { return '<div class="scroll"><table class="t sm"><tbody>' + rows.map(r => '<tr><th>Fila ' + r.r + '</th>' + r.text.map(x => '<td>' + E(x) + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>'; }
 function previewTable(t) {
   const cols = t.columns;
